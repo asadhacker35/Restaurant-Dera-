@@ -962,6 +962,7 @@ export interface OrderRecord {
   deletedAt?: string;
   deletedBy?: string;
   deleteReason?: string;
+  supabaseId?: string;
   revision?: number;
   createdBy?: string;
   createdAt: string;

@@ -617,18 +617,34 @@ export function mergeUnifiedOrderLists(params: {
   supabaseOrders?: OrderRecord[] | null;
   firestoreOrders?: OrderRecord[];
   pendingLocalOrders?: OrderRecord[];
+  deletedOrderIds?: ReadonlySet<string>;
 }): OrderRecord[] {
+  const deletedSet = params.deletedOrderIds;
+  const isBlocked = (ord: OrderRecord | undefined): boolean => {
+    if (!ord?.id) return true;
+    if (ord.deletedAt) return true;
+    if (!deletedSet || deletedSet.size === 0) return false;
+    if (deletedSet.has(ord.id)) return true;
+    if (ord.firestoreDocId && deletedSet.has(ord.firestoreDocId)) return true;
+    if (ord.supabaseId && deletedSet.has(ord.supabaseId)) return true;
+    const cleanedNum = String(ord.orderNumber || '').trim().replace(/^#/, '').toUpperCase();
+    if (/^DS-[A-Z0-9]{2,}-[A-Z0-9]{2,}$/.test(cleanedNum) && deletedSet.has(`num:${cleanedNum}`)) {
+      return true;
+    }
+    return false;
+  };
+
   const byId = new Map<string, OrderRecord>();
 
   // 1. Seed with Firestore orders (catches Customer mobile fallback orders + Counter fallback orders)
   for (const fsOrder of params.firestoreOrders || []) {
-    if (!fsOrder?.id) continue;
+    if (isBlocked(fsOrder)) continue;
     byId.set(fsOrder.id, fsOrder);
   }
 
   // 2. Overlay Supabase orders when fresher or equal (preferring higher revision or newer updatedAt)
   for (const sbOrder of params.supabaseOrders || []) {
-    if (!sbOrder?.id) continue;
+    if (isBlocked(sbOrder)) continue;
     const existing = byId.get(sbOrder.id);
     if (!existing) {
       byId.set(sbOrder.id, sbOrder);
@@ -643,9 +659,9 @@ export function mergeUnifiedOrderLists(params: {
     }
   }
 
-  // 3. Always preserve unsynced local pending / in-flight orders on top
+  // 3. Always preserve unsynced local pending / in-flight orders on top (unless deleted)
   for (const localItem of params.pendingLocalOrders || []) {
-    if (!localItem?.id) continue;
+    if (isBlocked(localItem)) continue;
     byId.set(localItem.id, localItem);
   }
 

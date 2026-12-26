@@ -180,6 +180,14 @@ import {
   type AdminOrdersCacheStatus,
 } from '../lib/adminOrderCache';
 import {
+  extractDeletedKeysFromAuditLog,
+  extractOrderIdentityKeys,
+  filterOutTombstonedOrders,
+  getDeletedOrderTombstoneIds,
+  isOrderTombstoned,
+  recordDeletedOrderTombstones,
+} from '../lib/deletedOrderTombstones';
+import {
   CACHE_TTL_POLICIES,
   clearAllCachesForUid,
   clearAllPrivateCaches,
@@ -2429,6 +2437,15 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
             }
           } else if (op.action === 'delete') {
             if (op.collectionName === 'orders') {
+              recordDeletedOrderTombstones([op.docId]);
+              firestoreFallbackOrdersRef.current = filterOutTombstonedOrders(
+                firestoreFallbackOrdersRef.current,
+              );
+              if (lastSupabaseOrdersRef.current) {
+                lastSupabaseOrdersRef.current = filterOutTombstonedOrders(
+                  lastSupabaseOrdersRef.current,
+                );
+              }
               const delOk = await sqlDeleteOrder(op.docId);
               if (!delOk) {
                 const sqlErr = getLastSqlClientError();
@@ -2439,7 +2456,14 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
                   );
                 }
               }
-              void deleteDoc(ref).catch(() => {});
+              try {
+                await withNetworkTimeout(deleteDoc(ref), 8000);
+              } catch (fsDelErr) {
+                const code = String((fsDelErr as {code?: unknown})?.code || '');
+                if (code !== 'not-found' && code !== 'permission-denied') {
+                  throw fsDelErr;
+                }
+              }
               void deleteDoc(doc(db, 'publicOrderTracking', op.docId)).catch(() => {});
             } else {
               await deleteDoc(ref);
@@ -2448,9 +2472,13 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
           await removeOfflineOp(op.id);
           syncedCount++;
           if (op.collectionName === 'orders') {
-            setOrders((prev) =>
-              prev.map((o) => (o.id === op.docId ? {...o, pendingSync: false} : o)),
-            );
+            if (op.action === 'delete') {
+              setOrders((prev) => prev.filter((o) => o.id !== op.docId && o.firestoreDocId !== op.docId));
+            } else {
+              setOrders((prev) =>
+                prev.map((o) => (o.id === op.docId ? {...o, pendingSync: false} : o)),
+              );
+            }
             void patchSyncHistoryEntry(op.docId, {
               serverRecordId: op.docId,
               syncStatus: 'synced_to_admin',
@@ -2629,6 +2657,29 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
           patchList(setHeldSales, true);
           break;
         case 'orders':
+          if (action === 'delete') {
+            const matchedOrder = ordersRef.current.find(
+              (o) => o.id === docId || o.firestoreDocId === docId || o.supabaseId === docId,
+            );
+            const tombKeys = matchedOrder ? extractOrderIdentityKeys(matchedOrder) : [docId];
+            if (!tombKeys.includes(docId)) tombKeys.push(docId);
+            const tombSet = recordDeletedOrderTombstones(tombKeys);
+            firestoreFallbackOrdersRef.current = filterOutTombstonedOrders(
+              firestoreFallbackOrdersRef.current,
+              tombSet,
+            );
+            if (lastSupabaseOrdersRef.current) {
+              lastSupabaseOrdersRef.current = filterOutTombstonedOrders(
+                lastSupabaseOrdersRef.current,
+                tombSet,
+              );
+            }
+            for (const key of tombKeys) {
+              backfilledFirestoreOrderIdsRef.current.add(key);
+            }
+            setOrders((prev) => filterOutTombstonedOrders(prev, tombSet));
+            break;
+          }
           patchList(setOrders, true);
           break;
         case 'printJobs':
@@ -3160,6 +3211,12 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         throw new Error('Invalid record identifier.');
       }
       if (collectionName === 'orders' && isOnline && user) {
+        const matchedOrder = ordersRef.current.find(
+          (o) => o.id === docId || o.firestoreDocId === docId || o.supabaseId === docId,
+        );
+        const tombKeys = matchedOrder ? extractOrderIdentityKeys(matchedOrder) : [docId];
+        if (!tombKeys.includes(docId)) tombKeys.push(docId);
+        recordDeletedOrderTombstones(tombKeys);
         const deletedOk = await sqlDeleteOrder(docId);
         if (!deletedOk) {
           const sqlErr = getLastSqlClientError();
@@ -3182,7 +3239,35 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         }
         applyOptimisticMutation('orders', docId, 'delete');
         setLastSyncedAt(new Date().toISOString());
-        void deleteDoc(doc(db, 'orders', docId)).catch(() => {});
+        const fsDocIdsToDelete = Array.from(
+          new Set(
+            [docId, matchedOrder?.firestoreDocId, matchedOrder?.id]
+              .map((v) => String(v || '').trim())
+              .filter(Boolean),
+          ),
+        );
+        let needsOfflineFsDelete = false;
+        for (const fsId of fsDocIdsToDelete) {
+          try {
+            await withNetworkTimeout(deleteDoc(doc(db, 'orders', fsId)), 8000);
+          } catch (fsErr) {
+            const code = String((fsErr as {code?: unknown})?.code || '');
+            if (code !== 'not-found' && code !== 'permission-denied') {
+              needsOfflineFsDelete = true;
+            }
+          }
+        }
+        if (needsOfflineFsDelete) {
+          await enqueueOfflineOp({
+            id: makeQueueOpId('orders', docId, '_del'),
+            idempotencyKey: `orders:${docId}:del:${Date.now()}`,
+            collectionName: 'orders',
+            docId,
+            action: 'delete',
+            createdAt: new Date().toISOString(),
+          });
+          await refreshPendingCount();
+        }
         return;
       }
       if (!isOnline || !user || !user.emailVerified) {
@@ -3242,7 +3327,10 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         const nowIso = new Date().toISOString();
         const actor = user?.email || adminProfile?.email || 'admin';
 
-        // Permanently delete order document from Firestore
+        // Record durable tombstones before deleting so no cache/backfill can resurrect this order
+        recordDeletedOrderTombstones(extractOrderIdentityKeys(order).concat(orderDocId));
+
+        // Permanently delete order document from Supabase and Firestore
         await safeDeleteDoc('orders', orderDocId);
         if (order.id && order.id !== orderDocId) {
           applyOptimisticMutation('orders', order.id, 'delete');
@@ -4197,9 +4285,26 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
       fsOrders: OrderRecord[],
     ) => {
       if (isWaiterOnlyListener || !fsOrders.length) return;
-      const sbIdSet = new Set(sbOrders.map((o) => o.id));
+      const tombstones = getDeletedOrderTombstoneIds();
+      const sbIdSet = new Set<string>();
+      for (const o of sbOrders) {
+        if (o?.id) sbIdSet.add(o.id);
+        if (o?.firestoreDocId) sbIdSet.add(o.firestoreDocId);
+        if (o?.supabaseId) sbIdSet.add(o.supabaseId);
+      }
       const missing = fsOrders
-        .filter((o) => o?.id && !sbIdSet.has(o.id) && !backfilledFirestoreOrderIdsRef.current.has(o.id))
+        .filter((o) => {
+          if (!o?.id) return false;
+          if (o.deletedAt) return false;
+          if (isOrderTombstoned(o, tombstones)) return false;
+          if (deletingOrderIdsRef.current.has(o.id)) return false;
+          if (o.firestoreDocId && deletingOrderIdsRef.current.has(o.firestoreDocId)) return false;
+          if (queuedDocKeysRef.current.has(`orders:${o.id}`)) return false;
+          if (sbIdSet.has(o.id)) return false;
+          if (o.firestoreDocId && sbIdSet.has(o.firestoreDocId)) return false;
+          if (backfilledFirestoreOrderIdsRef.current.has(o.id)) return false;
+          return true;
+        })
         .slice(0, 8);
       for (const item of missing) {
         backfilledFirestoreOrderIdsRef.current.add(item.id);
@@ -4212,10 +4317,12 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
     };
 
     const mergeAndPublishOrders = (sbOrders: OrderRecord[] | null) => {
+      const tombstones = getDeletedOrderTombstoneIds();
       setOrders((prev) => {
         const pendingLocal = prev.filter(
           (o) =>
             Boolean(o.pendingSync) &&
+            !isOrderTombstoned(o, tombstones) &&
             (queuedDocKeysRef.current.has(`orders:${o.id}`) ||
               inFlightOrderWritesRef.current.has(o.id)),
         );
@@ -4223,9 +4330,60 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
           supabaseOrders: sbOrders,
           firestoreOrders: firestoreFallbackOrdersRef.current,
           pendingLocalOrders: pendingLocal,
+          deletedOrderIds: tombstones,
         });
       });
     };
+
+    // Sync immutable order_deleted audit logs once for Admin so orders deleted on another
+    // device/day (e.g. yesterday) are immediately tombstoned and never resurrected or backfilled.
+    if (canAttachAdmin) {
+      void getDocs(
+        query(collection(db, 'auditLogs'), where('action', '==', 'order_deleted'), limit(150)),
+      )
+        .then((snap) => {
+          if (disposed || snap.empty) return;
+          const deletedKeys: string[] = [];
+          for (const d of snap.docs) {
+            const data = d.data() as {entityId?: unknown; summary?: unknown};
+            deletedKeys.push(
+              ...extractDeletedKeysFromAuditLog({
+                entityId: typeof data.entityId === 'string' ? data.entityId : '',
+                summary: typeof data.summary === 'string' ? data.summary : '',
+              }),
+            );
+          }
+          if (deletedKeys.length === 0) return;
+          const tombSet = recordDeletedOrderTombstones(deletedKeys);
+          for (const k of tombSet) {
+            backfilledFirestoreOrderIdsRef.current.add(k);
+          }
+          const staleFsOrders = firestoreFallbackOrdersRef.current.filter((o) =>
+            isOrderTombstoned(o, tombSet),
+          );
+          firestoreFallbackOrdersRef.current = filterOutTombstonedOrders(
+            firestoreFallbackOrdersRef.current,
+            tombSet,
+          );
+          if (lastSupabaseOrdersRef.current) {
+            lastSupabaseOrdersRef.current = filterOutTombstonedOrders(
+              lastSupabaseOrdersRef.current,
+              tombSet,
+            );
+          }
+          // Silently remove any stale zombie copies still sitting in Firestore for Admin
+          for (const stale of staleFsOrders.slice(0, 10)) {
+            const staleId = stale.firestoreDocId || stale.id;
+            if (staleId) {
+              void deleteDoc(doc(db, 'orders', staleId)).catch(() => {});
+            }
+          }
+          mergeAndPublishOrders(lastSupabaseOrdersRef.current);
+        })
+        .catch(() => {
+          // Non-fatal: local tombstones still guard this device
+        });
+    }
 
     // Live Firestore orders stream (picks up mobile fallback orders & offline-resilient Counter Table orders immediately)
     if (canAttachAdmin || canAttachCounter || isWaiterOnlyListener) {
@@ -4243,8 +4401,12 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
           fsOrdersQuery,
           (snap) => {
             if (disposed) return;
-            const mappedFs = snap.docs.map((docSnap) =>
-              normalizeOrderDoc(docSnap.id, docSnap.data() as Record<string, unknown>),
+            const tombstones = getDeletedOrderTombstoneIds();
+            const mappedFs = filterOutTombstonedOrders(
+              snap.docs.map((docSnap) =>
+                normalizeOrderDoc(docSnap.id, docSnap.data() as Record<string, unknown>),
+              ),
+              tombstones,
             );
             firestoreFallbackOrdersRef.current = mappedFs;
             firestoreOrdersActiveRef.current = true;
@@ -4361,8 +4523,12 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         return;
       }
       supabaseSqlSynced = true;
-      const normalizedRows = rows.map((r) =>
-        normalizeOrderDoc(String(r.id || ''), r as unknown as Record<string, unknown>),
+      const tombstones = getDeletedOrderTombstoneIds();
+      const normalizedRows = filterOutTombstonedOrders(
+        rows.map((r) =>
+          normalizeOrderDoc(String(r.id || ''), r as unknown as Record<string, unknown>),
+        ),
+        tombstones,
       );
       lastSupabaseOrdersRef.current = normalizedRows;
       backfillMissingFirestoreOrdersToSupabase(normalizedRows, firestoreFallbackOrdersRef.current);
@@ -4587,8 +4753,17 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
       ]);
       if (cancelled || lastAuthUidRef.current !== uid) return;
 
-      if (idbOrders && Array.isArray(idbOrders.orders) && idbOrders.orders.length > 0) {
-        setOrders((prev) => mergeOrdersMonotonic(prev, idbOrders.orders));
+      if (
+        idbOrders &&
+        Array.isArray(idbOrders.orders) &&
+        idbOrders.orders.length > 0 &&
+        !firestoreOrdersActiveRef.current &&
+        lastSupabaseOrdersRef.current === null
+      ) {
+        const filteredIdb = filterOutTombstonedOrders(idbOrders.orders);
+        if (filteredIdb.length > 0) {
+          setOrders((prev) => mergeOrdersMonotonic(prev, filteredIdb));
+        }
         setOrdersCacheLoadedFromIdb(true);
         setOrdersCacheLastSyncedAt(idbOrders.lastSyncedAt || idbOrders.savedAt);
         setOrdersCacheStatus((prev) => (prev === 'synced' ? prev : 'cached'));
@@ -4664,14 +4839,20 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         policy: CACHE_TTL_POLICIES.staffWorkspace,
         updatedAt: lastSyncedAt || nowIso,
       });
-      if (orders.length > 0) {
+      if (
+        orders.length > 0 ||
+        ordersCacheLoadedFromIdb ||
+        firestoreOrdersActiveRef.current ||
+        lastSupabaseOrdersRef.current !== null
+      ) {
+        const cleanOrders = filterOutTombstonedOrders(orders);
         void saveAdminOrderCache(`${portalScope}_${uid}`, {
-          orders,
+          orders: cleanOrders,
           pagination: {
-            loadedPages: Math.max(1, Math.ceil(orders.length / 350)),
+            loadedPages: Math.max(1, Math.ceil(cleanOrders.length / 350)),
             pageSize: 350,
             hasMore: hasMoreOrders,
-            totalKnown: ordersTotalCount ?? orders.length,
+            totalKnown: ordersTotalCount ?? cleanOrders.length,
           },
           lastSyncedAt: lastSyncedAt || nowIso,
         }).catch(() => {});
@@ -4686,6 +4867,7 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
     isApprovedWaiter,
     disableAutoPrint,
     hasMoreOrders,
+    ordersCacheLoadedFromIdb,
     ordersTotalCount,
     settings,
     admins,
@@ -6572,11 +6754,13 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
         }
       }
       if (firestoreOrdersActiveRef.current) {
+        const tombstones = getDeletedOrderTombstoneIds();
         let mergedList: OrderRecord[] = [];
         setOrders((prev) => {
           const pendingLocal = prev.filter(
             (o) =>
               Boolean(o.pendingSync) &&
+              !isOrderTombstoned(o, tombstones) &&
               (queuedDocKeysRef.current.has(`orders:${o.id}`) ||
                 inFlightOrderWritesRef.current.has(o.id)),
           );
@@ -6584,6 +6768,7 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
             supabaseOrders: lastSupabaseOrdersRef.current,
             firestoreOrders: firestoreFallbackOrdersRef.current,
             pendingLocalOrders: pendingLocal,
+            deletedOrderIds: tombstones,
           });
           return mergedList;
         });
@@ -6597,19 +6782,25 @@ export const AdminDataProvider: React.FC<{children: React.ReactNode; disableAuto
       setLastSyncError(sqlErr?.message || 'Failed to refresh orders from Supabase.');
       return ordersRef.current;
     }
-    const liveOrders = rows.map((r) => normalizeOrderDoc(String(r.id || ''), r as unknown as Record<string, unknown>));
+    const tombstones = getDeletedOrderTombstoneIds();
+    const liveOrders = filterOutTombstonedOrders(
+      rows.map((r) => normalizeOrderDoc(String(r.id || ''), r as unknown as Record<string, unknown>)),
+      tombstones,
+    );
     lastSupabaseOrdersRef.current = liveOrders;
     let mergedList: OrderRecord[] = liveOrders;
     setOrders((prev) => {
       const pendingLocal = prev.filter(
         (o) =>
           Boolean(o.pendingSync) &&
+          !isOrderTombstoned(o, tombstones) &&
           (queuedDocKeysRef.current.has(`orders:${o.id}`) || inFlightOrderWritesRef.current.has(o.id)),
       );
       mergedList = mergeUnifiedOrderLists({
         supabaseOrders: liveOrders,
         firestoreOrders: firestoreFallbackOrdersRef.current,
         pendingLocalOrders: pendingLocal,
+        deletedOrderIds: tombstones,
       });
       return mergedList;
     });
